@@ -839,4 +839,88 @@ mod tests {
         let result = FrozenRoaringBitmap::view(&buf);
         assert_eq!(result.unwrap_err(), FrozenError::BadCookie);
     }
+
+    #[test]
+    fn test_mixed_container_types() {
+        let mut rb = RoaringBitmap::new();
+        // Container 0: array (sparse values)
+        for i in (0..100).step_by(3) {
+            rb.insert(i);
+        }
+        // Container 1: bitmap (dense values, >4096)
+        rb.insert_range(65536..=70000);
+        // Container 2: array in another container
+        rb.insert(131072);
+        rb.insert(131073);
+
+        // Optimize to potentially get run containers
+        rb.optimize();
+
+        let size = rb.frozen_serialized_size();
+        let mut buf = aligned_buf(size);
+        rb.serialize_frozen_into(&mut buf).unwrap();
+
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+        assert_eq!(frozen.len(), rb.len());
+
+        // Verify via to_owned
+        let owned = frozen.to_owned();
+        assert_eq!(rb.len(), owned.len());
+
+        // Verify iterator matches
+        let original_vals: Vec<u32> = rb.iter().collect();
+        let frozen_vals: Vec<u32> = frozen.iter().collect();
+        assert_eq!(original_vals, frozen_vals);
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn proptest_frozen_roundtrip(bitmap in RoaringBitmap::arbitrary()) {
+            let size = bitmap.frozen_serialized_size();
+            let mut buf = aligned_buf(size);
+            bitmap.serialize_frozen_into(&mut buf).unwrap();
+
+            let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+            // Length must match
+            prop_assert_eq!(bitmap.len(), frozen.len());
+
+            // to_owned must produce equal bitmap
+            let owned = frozen.to_owned();
+            prop_assert_eq!(bitmap.len(), owned.len());
+
+            // Iterator must produce same values
+            let original_vals: Vec<u32> = bitmap.iter().collect();
+            let frozen_vals: Vec<u32> = frozen.iter().collect();
+            prop_assert_eq!(&original_vals, &frozen_vals);
+
+            // contains must agree
+            if let Some(min) = bitmap.min() {
+                prop_assert!(frozen.contains(min));
+            }
+            if let Some(max) = bitmap.max() {
+                prop_assert!(frozen.contains(max));
+            }
+            prop_assert_eq!(bitmap.min(), frozen.min());
+            prop_assert_eq!(bitmap.max(), frozen.max());
+        }
+
+        #[test]
+        fn proptest_frozen_roundtrip_with_runs(bitmap in RoaringBitmap::arbitrary()) {
+            let mut rb = bitmap;
+            rb.optimize(); // Force run compression where beneficial
+            let size = rb.frozen_serialized_size();
+            let mut buf = aligned_buf(size);
+            rb.serialize_frozen_into(&mut buf).unwrap();
+
+            let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+            prop_assert_eq!(rb.len(), frozen.len());
+
+            let original_vals: Vec<u32> = rb.iter().collect();
+            let frozen_vals: Vec<u32> = frozen.iter().collect();
+            prop_assert_eq!(&original_vals, &frozen_vals);
+        }
+    }
 }
