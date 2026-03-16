@@ -10,6 +10,8 @@ mod util;
 // Order of these modules matters as it determines the `impl` blocks order in
 // the docs
 mod cmp;
+#[cfg(feature = "std")]
+pub mod frozen;
 mod inherent;
 mod iter;
 mod ops;

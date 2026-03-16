@@ -31,6 +31,8 @@ pub mod bitmap;
 pub mod treemap;
 
 pub use bitmap::RoaringBitmap;
+#[cfg(feature = "std")]
+pub use bitmap::frozen::{FrozenRoaringBitmap, FrozenError};
 pub use treemap::RoaringTreemap;
 
 /// An error type that is returned when a `try_push` in a bitmap did not succeed.
