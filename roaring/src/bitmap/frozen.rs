@@ -14,7 +14,7 @@
 //! - Container data is at the beginning, metadata at the end
 
 use crate::bitmap::container::Container;
-use crate::bitmap::store::{BitmapStore, Store, BITMAP_LENGTH};
+use crate::bitmap::store::{ArrayStore, BitmapStore, Store, BITMAP_LENGTH};
 use crate::RoaringBitmap;
 use core::mem;
 
@@ -375,8 +375,6 @@ impl<'a> FrozenRoaringBitmap<'a> {
 
     /// Convert this frozen bitmap to an owned [`RoaringBitmap`], copying all container data.
     pub fn to_owned(&self) -> RoaringBitmap {
-        use crate::bitmap::store::ArrayStore;
-
         let containers = self.containers.iter().map(|fc| {
             let store = match &fc.store {
                 FrozenStore::Array(values) => {
@@ -401,6 +399,345 @@ impl<'a> FrozenRoaringBitmap<'a> {
         }).collect();
 
         RoaringBitmap { containers }
+    }
+}
+
+// --- Set Operations on FrozenRoaringBitmap ---
+
+use core::ops::{BitAnd, BitOr};
+
+impl FrozenStore<'_> {
+    /// AND two frozen stores, producing an owned Store.
+    fn and_frozen(&self, rhs: &FrozenStore<'_>) -> Store {
+        match (self, rhs) {
+            // Bitmap & Bitmap: word-by-word AND directly from frozen buffers
+            (FrozenStore::Bitmap { bits: b1, .. }, FrozenStore::Bitmap { bits: b2, .. }) => {
+                let mut result = Box::new([0u64; BITMAP_LENGTH]);
+                let mut len: u64 = 0;
+                for i in 0..BITMAP_LENGTH {
+                    result[i] = b1[i] & b2[i];
+                    len += result[i].count_ones() as u64;
+                }
+                Store::Bitmap(BitmapStore::from_unchecked(len, result))
+            }
+            // Array & Array: sorted merge intersection from frozen slices
+            (FrozenStore::Array(a), FrozenStore::Array(b)) => {
+                let mut result = Vec::with_capacity((*a).len().min((*b).len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        core::cmp::Ordering::Equal => {
+                            result.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                        core::cmp::Ordering::Less => i += 1,
+                        core::cmp::Ordering::Greater => j += 1,
+                    }
+                }
+                Store::Array(ArrayStore::from_vec_unchecked(result))
+            }
+            // Array & Bitmap: filter array elements by bitmap
+            (FrozenStore::Array(values), FrozenStore::Bitmap { bits, .. }) |
+            (FrozenStore::Bitmap { bits, .. }, FrozenStore::Array(values)) => {
+                let result: Vec<u16> = values.iter().copied()
+                    .filter(|&v| {
+                        let word_idx = v as usize / 64;
+                        let bit_idx = v as usize % 64;
+                        bits[word_idx] & (1u64 << bit_idx) != 0
+                    })
+                    .collect();
+                Store::Array(ArrayStore::from_vec_unchecked(result))
+            }
+            // Run involved: convert to owned and use existing Store BitAnd
+            _ => {
+                let lhs_owned = self.to_store();
+                let rhs_owned = rhs.to_store();
+                BitAnd::bitand(&lhs_owned, &rhs_owned)
+            }
+        }
+    }
+
+    /// OR two frozen stores, producing an owned Store.
+    fn or_frozen(&self, rhs: &FrozenStore<'_>) -> Store {
+        match (self, rhs) {
+            // Bitmap | Bitmap: word-by-word OR directly from frozen buffers
+            (FrozenStore::Bitmap { bits: b1, .. }, FrozenStore::Bitmap { bits: b2, .. }) => {
+                let mut result = Box::new([0u64; BITMAP_LENGTH]);
+                let mut len: u64 = 0;
+                for i in 0..BITMAP_LENGTH {
+                    result[i] = b1[i] | b2[i];
+                    len += result[i].count_ones() as u64;
+                }
+                Store::Bitmap(BitmapStore::from_unchecked(len, result))
+            }
+            // Array | Array: sorted merge union from frozen slices
+            (FrozenStore::Array(a), FrozenStore::Array(b)) => {
+                let mut result = Vec::with_capacity(a.len() + b.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        core::cmp::Ordering::Equal => {
+                            result.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                        core::cmp::Ordering::Less => { result.push(a[i]); i += 1; }
+                        core::cmp::Ordering::Greater => { result.push(b[j]); j += 1; }
+                    }
+                }
+                result.extend_from_slice(&a[i..]);
+                result.extend_from_slice(&b[j..]);
+                Store::Array(ArrayStore::from_vec_unchecked(result))
+            }
+            // Any other combo involving Bitmap or Run: convert and use existing OR
+            _ => {
+                let lhs_owned = self.to_store();
+                let rhs_owned = rhs.to_store();
+                BitOr::bitor(&lhs_owned, &rhs_owned)
+            }
+        }
+    }
+
+    /// AND a frozen store with an owned Store.
+    fn and_owned(&self, rhs: &Store) -> Store {
+        match (self, rhs) {
+            (FrozenStore::Bitmap { bits, .. }, Store::Bitmap(rhs_bits)) => {
+                let mut result = Box::new([0u64; BITMAP_LENGTH]);
+                let rhs_words = rhs_bits.as_array();
+                let mut len: u64 = 0;
+                for i in 0..BITMAP_LENGTH {
+                    result[i] = bits[i] & rhs_words[i];
+                    len += result[i].count_ones() as u64;
+                }
+                Store::Bitmap(BitmapStore::from_unchecked(len, result))
+            }
+            (FrozenStore::Array(values), Store::Bitmap(rhs_bits)) => {
+                let result: Vec<u16> = values.iter().copied()
+                    .filter(|&v| rhs_bits.contains(v))
+                    .collect();
+                Store::Array(ArrayStore::from_vec_unchecked(result))
+            }
+            (FrozenStore::Bitmap { bits, .. }, Store::Array(rhs_arr)) => {
+                let result: Vec<u16> = rhs_arr.iter().copied()
+                    .filter(|&v| {
+                        let word_idx = v as usize / 64;
+                        let bit_idx = v as usize % 64;
+                        bits[word_idx] & (1u64 << bit_idx) != 0
+                    })
+                    .collect();
+                Store::Array(ArrayStore::from_vec_unchecked(result))
+            }
+            (FrozenStore::Array(a), Store::Array(b)) => {
+                let mut result = Vec::with_capacity((*a).len().min(b.len() as usize));
+                let (mut i, mut j) = (0usize, 0usize);
+                let b_slice = b.as_slice();
+                while i < a.len() && j < b_slice.len() {
+                    match a[i].cmp(&b_slice[j]) {
+                        core::cmp::Ordering::Equal => {
+                            result.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                        core::cmp::Ordering::Less => i += 1,
+                        core::cmp::Ordering::Greater => j += 1,
+                    }
+                }
+                Store::Array(ArrayStore::from_vec_unchecked(result))
+            }
+            // Run involved: convert frozen side and use existing Store BitAnd
+            _ => {
+                let lhs_owned = self.to_store();
+                BitAnd::bitand(&lhs_owned, rhs)
+            }
+        }
+    }
+
+    /// OR a frozen store with an owned Store.
+    fn or_owned(&self, rhs: &Store) -> Store {
+        // Convert frozen side and use existing Store BitOr
+        let lhs_owned = self.to_store();
+        BitOr::bitor(&lhs_owned, rhs)
+    }
+
+    /// Convert a FrozenStore to an owned Store (single container, not full bitmap).
+    fn to_store(&self) -> Store {
+        match self {
+            FrozenStore::Array(values) => {
+                Store::Array(ArrayStore::from_vec_unchecked(values.to_vec()))
+            }
+            FrozenStore::Bitmap { len, bits } => {
+                let boxed = Box::new(**bits);
+                Store::Bitmap(BitmapStore::from_unchecked(*len, boxed))
+            }
+            FrozenStore::Run(runs) => {
+                use crate::bitmap::store::{Interval, IntervalStore};
+                let intervals: Vec<Interval> = runs.iter().map(|&[start_le, length_le]| {
+                    let start = u16::from_le(start_le);
+                    let length = u16::from_le(length_le);
+                    Interval::new_unchecked(start, start + length)
+                }).collect();
+                Store::Run(IntervalStore::from_vec_unchecked(intervals))
+            }
+        }
+    }
+}
+
+// --- BitAnd: FrozenRoaringBitmap & FrozenRoaringBitmap ---
+
+impl BitAnd<&FrozenRoaringBitmap<'_>> for &FrozenRoaringBitmap<'_> {
+    type Output = RoaringBitmap;
+
+    fn bitand(self, rhs: &FrozenRoaringBitmap<'_>) -> RoaringBitmap {
+        let mut containers = Vec::new();
+        let (mut li, mut ri) = (0usize, 0usize);
+        while li < self.containers.len() && ri < rhs.containers.len() {
+            match self.containers[li].key.cmp(&rhs.containers[ri].key) {
+                core::cmp::Ordering::Equal => {
+                    let store = self.containers[li].store.and_frozen(&rhs.containers[ri].store);
+                    let mut c = Container { key: self.containers[li].key, store };
+                    c.ensure_correct_store();
+                    if !c.is_empty() {
+                        containers.push(c);
+                    }
+                    li += 1;
+                    ri += 1;
+                }
+                core::cmp::Ordering::Less => li += 1,
+                core::cmp::Ordering::Greater => ri += 1,
+            }
+        }
+        RoaringBitmap { containers }
+    }
+}
+
+// --- BitAnd: FrozenRoaringBitmap & RoaringBitmap ---
+
+impl BitAnd<&RoaringBitmap> for &FrozenRoaringBitmap<'_> {
+    type Output = RoaringBitmap;
+
+    fn bitand(self, rhs: &RoaringBitmap) -> RoaringBitmap {
+        let mut containers = Vec::new();
+        let (mut li, mut ri) = (0usize, 0usize);
+        while li < self.containers.len() && ri < rhs.containers.len() {
+            match self.containers[li].key.cmp(&rhs.containers[ri].key) {
+                core::cmp::Ordering::Equal => {
+                    let store = self.containers[li].store.and_owned(&rhs.containers[ri].store);
+                    let mut c = Container { key: self.containers[li].key, store };
+                    c.ensure_correct_store();
+                    if !c.is_empty() {
+                        containers.push(c);
+                    }
+                    li += 1;
+                    ri += 1;
+                }
+                core::cmp::Ordering::Less => li += 1,
+                core::cmp::Ordering::Greater => ri += 1,
+            }
+        }
+        RoaringBitmap { containers }
+    }
+}
+
+impl BitAnd<&FrozenRoaringBitmap<'_>> for &RoaringBitmap {
+    type Output = RoaringBitmap;
+
+    fn bitand(self, rhs: &FrozenRoaringBitmap<'_>) -> RoaringBitmap {
+        BitAnd::bitand(rhs, self)
+    }
+}
+
+// --- BitOr: FrozenRoaringBitmap | FrozenRoaringBitmap ---
+
+impl BitOr<&FrozenRoaringBitmap<'_>> for &FrozenRoaringBitmap<'_> {
+    type Output = RoaringBitmap;
+
+    fn bitor(self, rhs: &FrozenRoaringBitmap<'_>) -> RoaringBitmap {
+        let mut containers = Vec::new();
+        let (mut li, mut ri) = (0usize, 0usize);
+        while li < self.containers.len() && ri < rhs.containers.len() {
+            match self.containers[li].key.cmp(&rhs.containers[ri].key) {
+                core::cmp::Ordering::Equal => {
+                    let store = self.containers[li].store.or_frozen(&rhs.containers[ri].store);
+                    let mut c = Container { key: self.containers[li].key, store };
+                    c.ensure_correct_store();
+                    containers.push(c);
+                    li += 1;
+                    ri += 1;
+                }
+                core::cmp::Ordering::Less => {
+                    let store = self.containers[li].store.to_store();
+                    containers.push(Container { key: self.containers[li].key, store });
+                    li += 1;
+                }
+                core::cmp::Ordering::Greater => {
+                    let store = rhs.containers[ri].store.to_store();
+                    containers.push(Container { key: rhs.containers[ri].key, store });
+                    ri += 1;
+                }
+            }
+        }
+        while li < self.containers.len() {
+            let store = self.containers[li].store.to_store();
+            containers.push(Container { key: self.containers[li].key, store });
+            li += 1;
+        }
+        while ri < rhs.containers.len() {
+            let store = rhs.containers[ri].store.to_store();
+            containers.push(Container { key: rhs.containers[ri].key, store });
+            ri += 1;
+        }
+        RoaringBitmap { containers }
+    }
+}
+
+// --- BitOr: FrozenRoaringBitmap | RoaringBitmap ---
+
+impl BitOr<&RoaringBitmap> for &FrozenRoaringBitmap<'_> {
+    type Output = RoaringBitmap;
+
+    fn bitor(self, rhs: &RoaringBitmap) -> RoaringBitmap {
+        let mut containers = Vec::new();
+        let (mut li, mut ri) = (0usize, 0usize);
+        while li < self.containers.len() && ri < rhs.containers.len() {
+            match self.containers[li].key.cmp(&rhs.containers[ri].key) {
+                core::cmp::Ordering::Equal => {
+                    let store = self.containers[li].store.or_owned(&rhs.containers[ri].store);
+                    let mut c = Container { key: self.containers[li].key, store };
+                    c.ensure_correct_store();
+                    containers.push(c);
+                    li += 1;
+                    ri += 1;
+                }
+                core::cmp::Ordering::Less => {
+                    let store = self.containers[li].store.to_store();
+                    containers.push(Container { key: self.containers[li].key, store });
+                    li += 1;
+                }
+                core::cmp::Ordering::Greater => {
+                    containers.push(rhs.containers[ri].clone());
+                    ri += 1;
+                }
+            }
+        }
+        while li < self.containers.len() {
+            let store = self.containers[li].store.to_store();
+            containers.push(Container { key: self.containers[li].key, store });
+            li += 1;
+        }
+        while ri < rhs.containers.len() {
+            containers.push(rhs.containers[ri].clone());
+            ri += 1;
+        }
+        RoaringBitmap { containers }
+    }
+}
+
+impl BitOr<&FrozenRoaringBitmap<'_>> for &RoaringBitmap {
+    type Output = RoaringBitmap;
+
+    fn bitor(self, rhs: &FrozenRoaringBitmap<'_>) -> RoaringBitmap {
+        BitOr::bitor(rhs, self)
     }
 }
 
@@ -873,6 +1210,171 @@ mod tests {
         assert_eq!(original_vals, frozen_vals);
     }
 
+    fn freeze(rb: &RoaringBitmap) -> (AlignedBuf, usize) {
+        let size = rb.frozen_serialized_size();
+        let mut buf = aligned_buf(size);
+        let written = rb.serialize_frozen_into(&mut buf).unwrap();
+        (buf, written)
+    }
+
+    #[test]
+    fn test_frozen_bitand_frozen() {
+        let a: RoaringBitmap = (0..1000).collect();
+        let b: RoaringBitmap = (500..1500).collect();
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &fa & &fb;
+        let expected = &a & &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_bitand_owned() {
+        let a: RoaringBitmap = (0..1000).collect();
+        let b: RoaringBitmap = (500..1500).collect();
+
+        let (buf_a, _) = freeze(&a);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+
+        let result = &fa & &b;
+        let expected = &a & &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_owned_bitand_frozen() {
+        let a: RoaringBitmap = (0..1000).collect();
+        let b: RoaringBitmap = (500..1500).collect();
+
+        let (buf_b, _) = freeze(&b);
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &a & &fb;
+        let expected = &a & &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_bitor_frozen() {
+        let a: RoaringBitmap = (0..1000).collect();
+        let b: RoaringBitmap = (500..1500).collect();
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &fa | &fb;
+        let expected = &a | &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_bitor_owned() {
+        let a: RoaringBitmap = (0..1000).collect();
+        let b: RoaringBitmap = (500..1500).collect();
+
+        let (buf_a, _) = freeze(&a);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+
+        let result = &fa | &b;
+        let expected = &a | &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_bitand_bitmap_containers() {
+        // Dense bitmaps (>4096 per container = bitmap storage)
+        let a: RoaringBitmap = (0..10000).collect();
+        let b: RoaringBitmap = (5000..15000).collect();
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &fa & &fb;
+        let expected = &a & &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_bitand_multi_container() {
+        // Span multiple containers (each covers 2^16 values)
+        let mut a = RoaringBitmap::new();
+        let mut b = RoaringBitmap::new();
+        for i in 0..100 { a.insert(i); b.insert(i + 50); }
+        for i in 0..100 { a.insert(65536 + i); b.insert(65536 + i + 50); }
+        a.insert(131072); // only in a
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &fa & &fb;
+        let expected = &a & &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_bitand_empty() {
+        let a: RoaringBitmap = (0..100).collect();
+        let b = RoaringBitmap::new();
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &fa & &fb;
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_frozen_bitand_run_containers() {
+        let mut a = RoaringBitmap::new();
+        a.insert_range(0..=10000);
+        a.optimize();
+        let mut b = RoaringBitmap::new();
+        b.insert_range(5000..=15000);
+        b.optimize();
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+        let result = &fa & &fb;
+        let expected = &a & &b;
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_frozen_chained_and() {
+        // The production pattern: first AND produces owned, then AND with frozen
+        let a: RoaringBitmap = (0..1000).collect();
+        let b: RoaringBitmap = (200..800).collect();
+        let c: RoaringBitmap = (400..600).collect();
+
+        let (buf_a, _) = freeze(&a);
+        let (buf_b, _) = freeze(&b);
+        let (buf_c, _) = freeze(&c);
+        let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+        let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+        let fc = FrozenRoaringBitmap::view(&buf_c).unwrap();
+
+        // Chained: frozen & frozen -> owned, then owned & frozen
+        let step1 = &fa & &fb;
+        let result = &fc & &step1;
+        let expected = &a & &b & &c;
+        assert_eq!(result, expected);
+    }
+
     use proptest::prelude::*;
 
     proptest! {
@@ -905,6 +1407,50 @@ mod tests {
             }
             prop_assert_eq!(bitmap.min(), frozen.min());
             prop_assert_eq!(bitmap.max(), frozen.max());
+        }
+
+        #[test]
+        fn proptest_frozen_bitand(a in RoaringBitmap::arbitrary(), b in RoaringBitmap::arbitrary()) {
+            let (buf_a, _) = freeze(&a);
+            let (buf_b, _) = freeze(&b);
+            let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+            let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+            // frozen & frozen
+            let result = &fa & &fb;
+            let expected = &a & &b;
+            prop_assert_eq!(result.len(), expected.len());
+            prop_assert_eq!(&result, &expected);
+
+            // frozen & owned
+            let result2 = &fa & &b;
+            prop_assert_eq!(&result2, &expected);
+
+            // owned & frozen
+            let result3 = &a & &fb;
+            prop_assert_eq!(&result3, &expected);
+        }
+
+        #[test]
+        fn proptest_frozen_bitor(a in RoaringBitmap::arbitrary(), b in RoaringBitmap::arbitrary()) {
+            let (buf_a, _) = freeze(&a);
+            let (buf_b, _) = freeze(&b);
+            let fa = FrozenRoaringBitmap::view(&buf_a).unwrap();
+            let fb = FrozenRoaringBitmap::view(&buf_b).unwrap();
+
+            // frozen | frozen
+            let result = &fa | &fb;
+            let expected = &a | &b;
+            prop_assert_eq!(result.len(), expected.len());
+            prop_assert_eq!(&result, &expected);
+
+            // frozen | owned
+            let result2 = &fa | &b;
+            prop_assert_eq!(&result2, &expected);
+
+            // owned | frozen
+            let result3 = &a | &fb;
+            prop_assert_eq!(&result3, &expected);
         }
 
         #[test]
