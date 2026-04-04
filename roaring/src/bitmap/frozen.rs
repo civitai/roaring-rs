@@ -402,6 +402,199 @@ impl<'a> FrozenRoaringBitmap<'a> {
     }
 }
 
+// --- apply_ops: container-level CoW ops application ---
+
+impl FrozenRoaringBitmap<'_> {
+    /// Apply set and clear operations to produce an owned [`RoaringBitmap`].
+    ///
+    /// This performs container-level copy-on-write: only containers that are
+    /// actually touched by ops are cloned and modified. Containers with no
+    /// pending ops are copied once (unavoidable for the owned output). This
+    /// avoids the full `to_owned()` + apply loop when the number of ops is
+    /// small relative to the bitmap's total container count.
+    ///
+    /// # Arguments
+    ///
+    /// - `sets`: sorted slice of u32 values to insert into the result
+    /// - `clears`: sorted slice of u32 values to remove from the result
+    ///
+    /// Both slices must be sorted ascending. Values present in both `sets`
+    /// and `clears` are treated as: set first, then clear (net result: absent).
+    ///
+    /// # Performance
+    ///
+    /// At 10M entries with ~100 ops, this is significantly faster than
+    /// `to_owned()` followed by individual `insert`/`remove` calls because:
+    /// - Only containers touched by ops are allocated separately
+    /// - The merge walk is O(containers + ops) rather than O(all_values)
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use roaring::{RoaringBitmap, FrozenRoaringBitmap};
+    ///
+    /// let base: RoaringBitmap = (0u32..10_000).collect();
+    ///
+    /// // Serialize into a 32-byte-aligned buffer
+    /// let size = base.frozen_serialized_size();
+    /// let mut backing = vec![0u8; size + 32];
+    /// let offset = (32 - (backing.as_ptr() as usize % 32)) % 32;
+    /// base.serialize_frozen_into(&mut backing[offset..offset + size]).unwrap();
+    /// let buf = &backing[offset..offset + size];
+    ///
+    /// let frozen = FrozenRoaringBitmap::view(buf).unwrap();
+    /// let result = frozen.apply_ops(&[10_001, 10_002], &[5, 6]);
+    /// assert!(result.contains(10_001));
+    /// assert!(!result.contains(5));
+    /// ```
+    pub fn apply_ops(&self, sets: &[u32], clears: &[u32]) -> RoaringBitmap {
+        // Group sets and clears by container key (high 16 bits).
+        // Since both are sorted, a single pass produces key-grouped windows.
+        // We represent op groups as (key: u16, sets_start, sets_end, clears_start, clears_end)
+        // but instead compute them on-the-fly during the merge walk.
+
+        // Helper: extract (key, low) from u32
+        #[inline(always)]
+        fn split(v: u32) -> (u16, u16) {
+            ((v >> 16) as u16, v as u16)
+        }
+
+        // Compute the next key boundary in a sorted u32 slice starting at `pos`.
+        // Returns the exclusive end index of the current run with the same key.
+        #[inline(always)]
+        fn key_end(slice: &[u32], start: usize) -> usize {
+            if start >= slice.len() {
+                return start;
+            }
+            let key = slice[start] >> 16;
+            let mut end = start + 1;
+            while end < slice.len() && slice[end] >> 16 == key {
+                end += 1;
+            }
+            end
+        }
+
+        let mut containers: Vec<Container> = Vec::with_capacity(
+            self.containers.len()
+                + key_count_estimate(sets)
+                + key_count_estimate(clears),
+        );
+
+        let mut fi = 0usize; // frozen container index
+        let mut si = 0usize; // sets index
+        let mut ci = 0usize; // clears index
+
+        loop {
+            // Determine the current leading key for sets and clears
+            let set_key: Option<u16> = sets.get(si).map(|&v| (v >> 16) as u16);
+            let clear_key: Option<u16> = clears.get(ci).map(|&v| (v >> 16) as u16);
+            let frozen_key: Option<u16> = self.containers.get(fi).map(|c| c.key);
+
+            // Pick the minimum key across all three cursors
+            let min_key = match (frozen_key, set_key, clear_key) {
+                (None, None, None) => break,
+                (Some(a), None, None) => a,
+                (None, Some(b), None) => b,
+                (None, None, Some(c)) => c,
+                (Some(a), Some(b), None) => a.min(b),
+                (Some(a), None, Some(c)) => a.min(c),
+                (None, Some(b), Some(c)) => b.min(c),
+                (Some(a), Some(b), Some(c)) => a.min(b).min(c),
+            };
+
+            // Collect ops for this key
+            let sets_for_key = if set_key == Some(min_key) {
+                let end = key_end(sets, si);
+                let slice = &sets[si..end];
+                si = end;
+                slice
+            } else {
+                &[]
+            };
+            let clears_for_key = if clear_key == Some(min_key) {
+                let end = key_end(clears, ci);
+                let slice = &clears[ci..end];
+                ci = end;
+                slice
+            } else {
+                &[]
+            };
+
+            let has_frozen = frozen_key == Some(min_key);
+            if has_frozen {
+                fi += 1;
+            }
+
+            let fc = if has_frozen {
+                Some(&self.containers[fi - 1])
+            } else {
+                None
+            };
+
+            let no_ops = sets_for_key.is_empty() && clears_for_key.is_empty();
+
+            if no_ops {
+                // Fast path: no ops touch this container — copy as-is
+                // (We must copy because the output is an owned RoaringBitmap)
+                let fc = fc.unwrap(); // has_frozen must be true if no_ops and we got here
+                let store = fc.store.to_store();
+                containers.push(Container { key: min_key, store });
+            } else if let Some(fc) = fc {
+                // Slow path: clone this frozen container's store, apply ops
+                let mut store = fc.store.to_store();
+                for &v in sets_for_key {
+                    let (_, lo) = split(v);
+                    store.insert(lo);
+                }
+                for &v in clears_for_key {
+                    let (_, lo) = split(v);
+                    store.remove(lo);
+                }
+                let mut c = Container { key: min_key, store };
+                c.ensure_correct_store();
+                if !c.is_empty() {
+                    containers.push(c);
+                }
+            } else {
+                // No frozen container for this key — only sets matter
+                // (clearing bits in a non-existent container is a no-op)
+                if !sets_for_key.is_empty() {
+                    let mut store = Store::new();
+                    for &v in sets_for_key {
+                        let (_, lo) = split(v);
+                        store.insert(lo);
+                    }
+                    let mut c = Container { key: min_key, store };
+                    c.ensure_correct_store();
+                    if !c.is_empty() {
+                        containers.push(c);
+                    }
+                }
+            }
+        }
+
+        RoaringBitmap { containers }
+    }
+}
+
+/// Estimate the number of distinct container keys in a sorted u32 slice.
+/// Used only to pre-size the output Vec; over-estimate is fine.
+fn key_count_estimate(slice: &[u32]) -> usize {
+    if slice.is_empty() {
+        return 0;
+    }
+    let mut count = 1usize;
+    let mut prev_key = slice[0] >> 16;
+    for &v in &slice[1..] {
+        let k = v >> 16;
+        if k != prev_key {
+            count += 1;
+            prev_key = k;
+        }
+    }
+    count
+}
+
 // --- Set Operations on FrozenRoaringBitmap ---
 
 use core::ops::{BitAnd, BitOr, Sub};
@@ -1578,5 +1771,196 @@ mod tests {
             let frozen_vals: Vec<u32> = frozen.iter().collect();
             prop_assert_eq!(&original_vals, &frozen_vals);
         }
+
+        /// Property: apply_ops(sets, clears) == (to_owned | sets) - clears
+        #[test]
+        fn proptest_apply_ops_matches_naive(
+            base in RoaringBitmap::arbitrary(),
+            mut sets in proptest::collection::vec(0u32..=u32::MAX, 0..50),
+            mut clears in proptest::collection::vec(0u32..=u32::MAX, 0..50),
+        ) {
+            sets.sort_unstable();
+            sets.dedup();
+            clears.sort_unstable();
+            clears.dedup();
+
+            let (buf, _) = freeze(&base);
+            let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+            // apply_ops result
+            let result = frozen.apply_ops(&sets, &clears);
+
+            // Naive reference: to_owned, insert all sets, remove all clears
+            let mut expected = frozen.to_owned();
+            for &v in &sets { expected.insert(v); }
+            for &v in &clears { expected.remove(v); }
+
+            prop_assert_eq!(&result, &expected,
+                "apply_ops diverged from naive: sets={:?}, clears={:?}", sets, clears);
+        }
+    }
+
+    // --- apply_ops unit tests ---
+
+    #[test]
+    fn test_apply_ops_empty_ops_matches_to_owned() {
+        let rb: RoaringBitmap = (0u32..1000).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[], &[]);
+        assert_eq!(result, frozen.to_owned());
+    }
+
+    #[test]
+    fn test_apply_ops_set_new_value_in_existing_container() {
+        // Container 0: values 0..100
+        let rb: RoaringBitmap = (0u32..100).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[200], &[]);
+        assert!(result.contains(200));
+        assert!(result.contains(0));
+        assert!(result.contains(99));
+        assert_eq!(result.len(), 101);
+    }
+
+    #[test]
+    fn test_apply_ops_clear_existing_value() {
+        let rb: RoaringBitmap = (0u32..100).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[], &[50]);
+        assert!(!result.contains(50));
+        assert!(result.contains(49));
+        assert!(result.contains(51));
+        assert_eq!(result.len(), 99);
+    }
+
+    #[test]
+    fn test_apply_ops_set_in_new_container() {
+        // Frozen only has container 0 (values 0..100)
+        let rb: RoaringBitmap = (0u32..100).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        // Set a value in container 1 (65536+)
+        let result = frozen.apply_ops(&[65536, 65537], &[]);
+        assert!(result.contains(65536));
+        assert!(result.contains(65537));
+        assert!(result.contains(0));
+        assert_eq!(result.len(), 102);
+    }
+
+    #[test]
+    fn test_apply_ops_clear_nonexistent_value_is_noop() {
+        let rb: RoaringBitmap = (0u32..100).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        // Clear values that don't exist — should not change cardinality
+        let result = frozen.apply_ops(&[], &[200, 65536]);
+        assert_eq!(result.len(), 100);
+        assert_eq!(result, frozen.to_owned());
+    }
+
+    #[test]
+    fn test_apply_ops_set_then_clear_same_value_net_absent() {
+        // Value 500 is in base. We set AND clear it — net result: absent.
+        let rb: RoaringBitmap = (0u32..1000).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[500], &[500]);
+        // Set is applied first, then clear — value 500 ends up absent
+        assert!(!result.contains(500));
+    }
+
+    #[test]
+    fn test_apply_ops_multiple_containers_mixed_ops() {
+        let mut rb = RoaringBitmap::new();
+        // Container 0: values 0..100
+        for i in 0u32..100 { rb.insert(i); }
+        // Container 1: values 65536..65636
+        for i in 65536u32..65636 { rb.insert(i); }
+        // Container 2: values 131072..131172
+        for i in 131072u32..131172 { rb.insert(i); }
+
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        // Sets: new value in container 0, new container 3
+        // Clears: value from container 1, missing value in container 2
+        let sets = vec![99u32, 100, 196608]; // 196608 = 3 * 65536
+        let clears = vec![65536u32, 131073, 999999];
+
+        let result = frozen.apply_ops(&sets, &clears);
+
+        // Build expected via naive approach
+        let mut expected = frozen.to_owned();
+        for &v in &sets { expected.insert(v); }
+        for &v in &clears { expected.remove(v); }
+
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_apply_ops_bitmap_container_set_and_clear() {
+        // Dense container (>4096 values) → bitmap storage
+        let rb: RoaringBitmap = (0u32..5000).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[9999], &[0, 4999]);
+
+        assert!(result.contains(9999));
+        assert!(!result.contains(0));
+        assert!(!result.contains(4999));
+        assert!(result.contains(1));
+        assert_eq!(result.len(), 4999); // 5000 - 2 cleared + 1 set
+    }
+
+    #[test]
+    fn test_apply_ops_run_container() {
+        let mut rb = RoaringBitmap::new();
+        rb.insert_range(0..=10000);
+        rb.optimize(); // force run encoding
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[20000], &[5000]);
+
+        assert!(result.contains(20000));
+        assert!(!result.contains(5000));
+        assert!(result.contains(4999));
+        assert!(result.contains(5001));
+        assert_eq!(result.len(), 10001); // 10001 - 1 cleared + 1 set
+    }
+
+    #[test]
+    fn test_apply_ops_on_empty_frozen_bitmap() {
+        let rb = RoaringBitmap::new();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let result = frozen.apply_ops(&[1, 2, 3, 65536], &[]);
+        assert_eq!(result.len(), 4);
+        assert!(result.contains(1));
+        assert!(result.contains(2));
+        assert!(result.contains(3));
+        assert!(result.contains(65536));
+    }
+
+    #[test]
+    fn test_apply_ops_large_set_clears_all_values() {
+        let rb: RoaringBitmap = (0u32..10).collect();
+        let (buf, _) = freeze(&rb);
+        let frozen = FrozenRoaringBitmap::view(&buf).unwrap();
+
+        let clears: Vec<u32> = (0u32..10).collect();
+        let result = frozen.apply_ops(&[], &clears);
+        assert!(result.is_empty());
     }
 }

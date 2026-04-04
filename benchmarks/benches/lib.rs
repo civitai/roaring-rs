@@ -717,6 +717,87 @@ fn insert_range_treemap(c: &mut Criterion) {
     }
 }
 
+/// Freeze a RoaringBitmap into a 32-byte-aligned buffer, returning (backing_vec, data_slice_start).
+///
+/// The returned Vec must be kept alive for the lifetime of any FrozenRoaringBitmap view into it.
+/// The usable data starts at `offset` bytes into the Vec.
+fn make_frozen_buf(rb: &RoaringBitmap) -> (Vec<u8>, usize) {
+    let size = rb.frozen_serialized_size();
+    // Over-allocate by 32 so we can find a 32-byte-aligned start
+    let mut backing = vec![0u8; size + 32];
+    let base = backing.as_ptr() as usize;
+    let offset = (32 - (base % 32)) % 32;
+    rb.serialize_frozen_into(&mut backing[offset..offset + size]).unwrap();
+    (backing, offset)
+}
+
+/// Benchmark: apply_ops (container-level CoW) vs to_owned + insert/remove (full copy).
+///
+/// Scenarios:
+///   - 10M entries, 10 ops  (few ops, large bitmap)
+///   - 10M entries, 100 ops (the primary target use case)
+///   - 10M entries, 1000 ops
+///   - 100K entries, 100 ops (small bitmap baseline)
+fn apply_ops_bench(c: &mut Criterion) {
+    use roaring::FrozenRoaringBitmap;
+
+    struct Scenario {
+        name: &'static str,
+        n_values: u32,
+        n_ops: u32,
+    }
+
+    let scenarios = [
+        Scenario { name: "10M_10ops",   n_values: 10_000_000, n_ops: 10 },
+        Scenario { name: "10M_100ops",  n_values: 10_000_000, n_ops: 100 },
+        Scenario { name: "10M_1000ops", n_values: 10_000_000, n_ops: 1_000 },
+        Scenario { name: "100K_100ops", n_values: 100_000,    n_ops: 100 },
+    ];
+
+    for s in &scenarios {
+        // Build the base bitmap: values 0..n_values
+        let rb: RoaringBitmap = (0..s.n_values).collect();
+
+        // Freeze it
+        let (backing, offset) = make_frozen_buf(&rb);
+        let frozen_slice = &backing[offset..offset + rb.frozen_serialized_size()];
+
+        // Ops: set values just above the top (not in bitmap), clear values near the bottom
+        // Use hash-scattered values to avoid trivial container alignment
+        let sets: Vec<u32> = (0..s.n_ops)
+            .map(|i| s.n_values + i * 13 + 1)
+            .collect();
+        let clears: Vec<u32> = (0..s.n_ops)
+            .map(|i| i * 97)
+            .take_while(|&v| v < s.n_values)
+            .collect();
+        // sets and clears are already sorted since we used increasing formulas
+
+        let mut group = c.benchmark_group(format!("apply_ops/{}", s.name));
+
+        // Baseline: to_owned() then individual insert/remove
+        group.bench_function("to_owned_then_apply", |b| {
+            b.iter(|| {
+                let frozen = FrozenRoaringBitmap::view(black_box(frozen_slice)).unwrap();
+                let mut owned = frozen.to_owned();
+                for &v in &sets   { owned.insert(v); }
+                for &v in &clears { owned.remove(v); }
+                black_box(owned)
+            });
+        });
+
+        // New path: apply_ops (container-level CoW)
+        group.bench_function("apply_ops", |b| {
+            b.iter(|| {
+                let frozen = FrozenRoaringBitmap::view(black_box(frozen_slice)).unwrap();
+                black_box(frozen.apply_ops(&sets, &clears))
+            });
+        });
+
+        group.finish();
+    }
+}
+
 criterion_group!(
     benches,
     creation,
@@ -740,6 +821,7 @@ criterion_group!(
     serialization,
     deserialization,
     successive_and,
-    successive_or
+    successive_or,
+    apply_ops_bench
 );
 criterion_main!(benches);
